@@ -103,6 +103,27 @@
           </div>
         </div>
 
+        <!-- bad segments (skipped byte ranges) -->
+        <section id="bad-segments-card" class="card hidden">
+          <div class="card-row">
+            <h2 class="card-title">坏段列表（跳过的字节区间）</h2>
+            <span id="bad-segments-summary" class="badge badge-aborted"></span>
+          </div>
+          <p class="hint">坏段从坏页起点算到其后第一个合格页起点；下载与试听已剔除这些字节，
+             其余页与上传逐字节一致，坏段后的音频保持原时间位置。</p>
+          <div class="table-wrap">
+            <table class="seg-table">
+              <thead>
+                <tr>
+                  <th>#</th><th>原因</th><th>起始偏移</th><th>结束偏移</th><th>长度</th>
+                  <th>granule 前→后</th><th>丢失时长</th><th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="bad-segments-rows"></tbody>
+            </table>
+          </div>
+        </section>
+
         <!-- metrics -->
         <section class="card metrics-card">
           <div class="metric metric-main">
@@ -145,7 +166,7 @@
             <button id="btn-load-player" class="btn btn-outline btn-sm">载入最新校验段并播放</button>
           </div>
           <audio id="player" controls preload="none" playsinline></audio>
-          <p class="hint" id="player-note">播放器加载的是点击时刻的<strong>固定快照</strong>：前缀页与上传字节逐字节一致，末尾由服务端补一个带正确 CRC 的 EOS 结束页。上传继续不影响已加载的播放与在途下载。</p>
+          <p class="hint" id="player-note">播放器加载的是点击时刻的<strong>固定快照</strong>：保留的好页与上传字节逐字节一致（坏段字节已剔除），末尾在缺少原始 EOS 时由服务端补一个带正确 CRC 的 EOS 结束页。上传继续不影响已加载的播放与在途下载。</p>
         </section>
 
         <!-- upload / simulation -->
@@ -218,11 +239,15 @@ curl http://localhost:8000/api/calls/&lt;call_id&gt;
 # 下载点击时刻的已校验快照 / 原始字节
 curl -OJ http://localhost:8000/api/calls/&lt;call_id&gt;/download
 curl -OJ http://localhost:8000/api/calls/&lt;call_id&gt;/raw</code></pre>
-              <p>坏页判定：CRC 校验和错、魔数 <code>OggS</code> 或版本号错、页序号跳号、流序列号不符。
-                 命中坏页即停止接收，坏页之前的已校验页原样存档并补 EOS 页；缺少 OpusHead/OpusTags 的整份拒收。
-                 强停重启后，重启前仍处于上传中的通话自动按 <code>process_restart</code> 中止并恢复归档。</p>
+              <p>坏页判定：CRC 校验和错、魔数 <code>OggS</code> 或版本号错、流序列号不符、
+                 重发的旧页（页序号不大于已收最后一页）。命中坏页后<strong>不会中止整通通话</strong>：
+                 服务记录一个坏段，并从坏页之后第一个合格页（CRC 正确、serial 一致、seq 更大）接着校验；
+                 页面本身完好只是跳号的页直接算合格。坏段从坏页起点算到该合格页起点，下载/试听已剔除这些字节，
+                 坏段后音频保持原时间位置。坏页后 1 MiB 内找不到合格页、或上传在此之前结束，才按该坏页的原因和偏移中止；
+                 缺少 OpusHead/OpusTags（含其损坏）的整份拒收。
+                 强停重启后，重启前仍处于上传中的通话自动恢复坏段列表与可收听内容。</p>
               <p>命令行模拟/故障注入：<code>python3 scripts/simulate_push.py --file call.ogg --fault crc</code>
-                 （支持 <code>crc/magic/version/seq/serial/disconnect</code> 与 <code>--http-chunked</code>）。</p>
+                 （支持 <code>crc/magic/version/seq/serial/foreign/stale/giveup/disconnect</code>）。</p>
             </div>
           </details>
         </section>

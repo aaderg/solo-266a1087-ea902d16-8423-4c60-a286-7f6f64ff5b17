@@ -16,6 +16,8 @@
     mDuration: $("m-duration"), mDurationPcm: $("m-duration-pcm"),
     mPages: $("m-pages"), mBytes: $("m-bytes"), mOffset: $("m-offset"),
     mPreskip: $("m-preskip"), mHeaders: $("m-headers"), mArchive: $("m-archive"),
+    badSegmentsCard: $("bad-segments-card"), badSegmentsRows: $("bad-segments-rows"),
+    badSegmentsSummary: $("bad-segments-summary"),
     player: $("player"), playerNote: $("player-note"), btnLoadPlayer: $("btn-load-player"),
     uploadCard: $("upload-card"), uploadFile: $("upload-file"),
     btnUploadOnce: $("btn-upload-once"), progressTrack: $("progress-track"),
@@ -153,6 +155,10 @@
       const reason = c.abort_reason_label
         ? `<span title="${esc(c.abort_reason_label)}">${esc(c.abort_reason_label)}</span>`
         : "";
+      const segNote = c.bad_segment_count
+        ? `<span style="color:var(--amber)">⛔ ${Number(c.bad_segment_count)} 个坏段已跳过` +
+          (c.open_bad_segment ? "（等待合格页）" : "") + `</span>`
+        : "";
       return `
         <button class="call-item${active}" data-id="${esc(c.id)}" type="button">
           <div class="call-item-top">
@@ -164,7 +170,7 @@
             <span class="call-item-dur">${fmtClock(c.duration_seconds)}</span>
             <span>${fmtBytes(c.raw_bytes)} · ${esc(fmtTime(c.created_at).slice(5))}</span>
           </div>
-          ${reason ? `<div class="call-item-meta"><span style="color:var(--amber)">⚠ ${reason}</span></div>` : ""}
+          ${reason || segNote ? `<div class="call-item-meta">${reason}${reason && segNote ? " · " : ""}${segNote}</div>` : ""}
         </button>`;
     }).join("");
   }
@@ -231,6 +237,7 @@
       : (m.status === "rejected" ? "不归档" : "—");
 
     renderBanner(m);
+    renderBadSegments(m);
     renderUploadState(m);
 
     // Auto-arm the player once audio exists (fixed snapshot, no autoplay).
@@ -248,7 +255,10 @@
       b.classList.remove("hidden");
       b.classList.add("aborted");
       els.reasonIcon.textContent = "⚠";
-      els.reasonTitle.textContent = `上传已中止 —— 坏页/断网位置之前的已校验内容已存档`;
+      const nAbort = (m.bad_segments || []).length;
+      els.reasonTitle.textContent = nAbort
+        ? `上传已中止 —— 已跳过 ${nAbort} 个坏段，中止点之前的合格内容已存档`
+        : "上传已中止 —— 坏页/断网位置之前的已校验内容已存档";
       els.reasonMsg.textContent = m.abort_message || m.abort_reason_label || m.abort_reason || "";
       els.reasonFacts.innerHTML = factsHtml(m);
     } else if (m.status === "rejected") {
@@ -259,14 +269,28 @@
       els.reasonMsg.textContent = m.abort_message || m.abort_reason_label || m.abort_reason || "";
       els.reasonFacts.innerHTML = factsHtml(m);
     } else if (m.status === "completed") {
-      b.classList.remove("hidden");
-      b.classList.add("completed-note");
-      els.reasonIcon.textContent = "✓";
-      els.reasonTitle.textContent = "通话上传完整结束，已按原始 Ogg 流归档";
-      els.reasonMsg.textContent = "流中包含 EOS 结束页，归档文件与上传字节一致。";
-      els.reasonFacts.innerHTML =
-        `<span>归档 <b>${esc(fmtBytes(m.archive_bytes || 0))}</b></span>` +
-        (m.archive_sha256 ? `<span>sha256 <b>${esc(m.archive_sha256.slice(0, 24))}…</b></span>` : "");
+      const n = (m.bad_segments || []).length;
+      if (n) {
+        b.classList.remove("hidden");
+        b.classList.add("aborted");
+        els.reasonIcon.textContent = "⚠";
+        els.reasonTitle.textContent = `通话已完整归档，期间跳过 ${n} 个坏段并从合格页续收`;
+        els.reasonMsg.textContent =
+          "坏页未中断收录：坏段字节已从可播放归档中剔除，其余页与上传逐字节一致，坏段后音频保持原时间位置。";
+        els.reasonFacts.innerHTML =
+          `<span>坏段数 <b>${n}</b></span>` +
+          `<span>归档 <b>${esc(fmtBytes(m.archive_bytes || 0))}</b></span>` +
+          (m.archive_sha256 ? `<span>sha256 <b>${esc(m.archive_sha256.slice(0, 24))}…</b></span>` : "");
+      } else {
+        b.classList.remove("hidden");
+        b.classList.add("completed-note");
+        els.reasonIcon.textContent = "✓";
+        els.reasonTitle.textContent = "通话上传完整结束，已按原始 Ogg 流归档";
+        els.reasonMsg.textContent = "流中包含 EOS 结束页，归档文件与上传字节一致。";
+        els.reasonFacts.innerHTML =
+          `<span>归档 <b>${esc(fmtBytes(m.archive_bytes || 0))}</b></span>` +
+          (m.archive_sha256 ? `<span>sha256 <b>${esc(m.archive_sha256.slice(0, 24))}…</b></span>` : "");
+      }
     }
   }
 
@@ -288,6 +312,45 @@
       if (bp.actual_magic) parts.push(`<span>实际魔数 <b>${esc(bp.actual_magic)}</b></span>`);
     }
     return parts.join("");
+  }
+
+  function renderBadSegments(m) {
+    const segs = Array.isArray(m.bad_segments) ? m.bad_segments : [];
+    if (!segs.length) {
+      els.badSegmentsCard.classList.add("hidden");
+      return;
+    }
+    els.badSegmentsCard.classList.remove("hidden");
+    const open = segs.filter((s) => !s.closed || s.recovered === false).length;
+    els.badSegmentsSummary.textContent =
+      `${segs.length} 个坏段` + (open ? ` · ${open} 个未恢复` : " · 均已跳过续收");
+
+    els.badSegmentsRows.innerHTML = segs.map((s, i) => {
+      const start = Number(s.start_offset);
+      const end = s.end_offset == null ? null : Number(s.end_offset);
+      const len = s.length_bytes == null ? null : Number(s.length_bytes);
+      const granBefore = s.granule_before == null ? "—" : Number(s.granule_before).toLocaleString();
+      const granAfter = s.granule_after == null ? "—" : Number(s.granule_after).toLocaleString();
+      const lost = s.lost_duration_seconds == null
+        ? "—"
+        : `${fmtClock(s.lost_duration_seconds)}（${Number(s.lost_samples).toLocaleString()} 采样）`;
+      const status = s.recovered === true
+        ? `<span class="seg-ok">已跳过 · 续收</span>`
+        : (s.window_exhausted
+            ? `<span class="seg-bad">超 1 MiB 未恢复 · 中止</span>`
+            : `<span class="seg-warn">等待合格页…</span>`);
+      return `
+        <tr>
+          <td>${i + 1}</td>
+          <td title="${esc(s.message || "")}">${esc(s.reason_label || s.reason)}</td>
+          <td><code>${start.toLocaleString()}</code><br><span class="sub">0x${start.toString(16)}</span></td>
+          <td>${end == null ? "—" : `<code>${end.toLocaleString()}</code><br><span class="sub">0x${end.toString(16)}</span>`}</td>
+          <td>${len == null ? "—" : fmtBytes(len)}</td>
+          <td class="mono">${granBefore} → ${granAfter}</td>
+          <td>${esc(lost)}</td>
+          <td>${status}</td>
+        </tr>`;
+    }).join("");
   }
 
   function renderUploadState(m) {
@@ -320,7 +383,7 @@
     els.player.preload = "auto";
     els.playerNote.innerHTML =
       `当前播放器固定于创建快照时刻的校验位置：<b>${fmtClock(res.data.duration_seconds)}</b>` +
-      `（${fmtBytes(res.data.total_bytes)}，前缀页与上传字节一致 + EOS 收尾页）。`;
+      `（${fmtBytes(res.data.total_bytes)}，好页与上传字节一致、坏段已剔除 + EOS 收尾页）。`;
     if (autoplay) {
       try { await els.player.play(); } catch (_) { /* 浏览器可能阻止自动播放，用户可点播放 */ }
     }

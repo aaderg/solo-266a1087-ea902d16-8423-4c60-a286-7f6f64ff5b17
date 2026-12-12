@@ -46,6 +46,7 @@ from .store import (
     REASON_CHUNK_COMPLETE,
     REASON_STREAM_CLOSED,
     CallStore,
+    UploadRejected,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -120,6 +121,42 @@ def iter_until_eof(rfile, block: int = READ_BLOCK) -> Iterator[bytes]:
 # View streaming (virtual live snapshot or materialized archive)
 # ---------------------------------------------------------------------------
 
+def _iter_run_range(runs: list[tuple[int, int]], raw_path: str,
+                    logical_start: int, logical_end_inclusive: int) -> Iterator[bytes]:
+    """Stream raw.ogg bytes for logical positions [start, end] across runs.
+
+    ``runs`` are physical [start, end) ranges; logical position is the offset
+    inside the concatenation of the runs (bad segments removed).
+    """
+    pos = logical_start
+    end = logical_end_inclusive + 1
+    if end <= pos:
+        return
+    bases: list[int] = []
+    cursor = 0
+    for run_start, run_end in runs:
+        bases.append(cursor)
+        cursor += run_end - run_start
+    with open(raw_path, "rb") as f:
+        for (run_start, run_end), base in zip(runs, bases):
+            run_len = run_end - run_start
+            if pos >= end:
+                break
+            if pos >= base + run_len:
+                continue
+            inner = max(0, pos - base)
+            f.seek(run_start + inner)
+            take_end = min(end, base + run_len)
+            remaining = take_end - max(pos, base)
+            while remaining > 0:
+                buf = f.read(min(READ_BLOCK, remaining))
+                if not buf:
+                    break
+                yield buf
+                remaining -= len(buf)
+            pos = take_end
+
+
 def iter_view_range(view: dict[str, Any], start: int, end: int) -> Iterator[bytes]:
     """Yield bytes [start, end] (inclusive) of an audio view."""
     if view["kind"] == "file":
@@ -134,31 +171,25 @@ def iter_view_range(view: dict[str, Any], start: int, end: int) -> Iterator[byte
                 yield buf
         return
 
-    # virtual: [0, cut) from raw.ogg, then the synthesized EOS page bytes
-    cut = int(view["cut"])
+    # virtual: good runs from raw.ogg (bad segments excluded), then the
+    # synthesized EOS page bytes
+    runs: list[tuple[int, int]] = view["runs"]
+    good_bytes = int(view["good_bytes"])
     eos: bytes = view["eos"]
     raw_path = view["raw_path"]
     pos = start
-    with open(raw_path, "rb") as f:
-        while pos <= end:
-            if pos < cut:
-                seg_end = min(end + 1, cut)
-                f.seek(pos)
-                take = min(READ_BLOCK, seg_end - pos)
-                buf = f.read(take)
-                if not buf:
-                    # raw is shorter than the captured cut (should not happen)
-                    break
-                yield buf
-                pos += len(buf)
-            else:
-                ep = pos - cut
-                avail = len(eos) - ep
-                if avail <= 0:
-                    break
-                take = min(READ_BLOCK, end + 1 - pos, avail)
-                yield eos[ep:ep + take]
-                pos += take
+    if pos < good_bytes:
+        seg_end = min(end, good_bytes - 1)
+        yield from _iter_run_range(runs, raw_path, pos, seg_end)
+        pos = good_bytes
+    while pos <= end:
+        ep = pos - good_bytes
+        avail = len(eos) - ep
+        if avail <= 0:
+            break
+        take = min(READ_BLOCK, end + 1 - pos, avail)
+        yield eos[ep:ep + take]
+        pos += take
 
 
 # ---------------------------------------------------------------------------
@@ -462,13 +493,16 @@ class ArchiveHandler(BaseHTTPRequestHandler):
 
     def _handle_stream(self, session) -> None:
         """Consume one continuous upload and close the call at body end."""
-        bad_page: Optional[ogg.OggBadPage] = None
+        terminal_error: Optional[Exception] = None
         try:
             for chunk in self._body_chunks():
                 try:
                     session.append_and_parse(chunk)
-                except ogg.OggBadPage as bad:
-                    bad_page = bad
+                except (ogg.OggBadPage, UploadRejected) as bad:
+                    # Session already finalized inside append_and_parse:
+                    # resync window exhausted (OggBadPage) or a bad page
+                    # arrived before the mandatory headers (UploadRejected).
+                    terminal_error = bad
                     break
         except (ConnectionError, BrokenPipeError, ConnectionResetError,
                 socket.timeout, OSError) as exc:
@@ -479,8 +513,7 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-        if bad_page is not None:
-            # Session already finalized inside append_and_parse.
+        if terminal_error is not None:
             meta = session.snapshot()
             self._send_json(meta, status=422,
                             extra_headers={"Connection": "close"})
@@ -493,13 +526,13 @@ class ArchiveHandler(BaseHTTPRequestHandler):
 
     def _handle_chunk(self, session) -> None:
         """Append a single chunk request; the response carries fresh state."""
-        bad_page: Optional[ogg.OggBadPage] = None
+        terminal_error: Optional[Exception] = None
         try:
             for chunk in self._body_chunks():
                 try:
                     session.append_and_parse(chunk)
-                except ogg.OggBadPage as bad:
-                    bad_page = bad
+                except (ogg.OggBadPage, UploadRejected) as bad:
+                    terminal_error = bad
                     break
         except (ConnectionError, BrokenPipeError, ConnectionResetError,
                 socket.timeout, OSError) as exc:
@@ -511,8 +544,8 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             return
 
         meta = session.snapshot()
-        if bad_page is not None or meta["status"] != "uploading":
-            self._send_json(meta, status=422 if bad_page else 200)
+        if terminal_error is not None or meta["status"] != "uploading":
+            self._send_json(meta, status=422 if terminal_error else 200)
             return
         self._send_json(meta, status=200)
 

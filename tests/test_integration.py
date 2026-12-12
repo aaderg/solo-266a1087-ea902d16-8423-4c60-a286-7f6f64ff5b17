@@ -205,9 +205,10 @@ def run_inprocess_tests(data_dir: Path):
         check("live snapshot decodes to ~95688 samples",
               isinstance(samples, int) and abs(samples - 95688) <= 1920 * 2, samples)
 
-        # ---- fault injection ------------------------------------------------
-        def fault_flow(name, stream_blob, expected_reason, expect_status=422,
-                       reject=False, check_offset=None):
+        # ---- fault injection: skip bad segments, keep recording -----------
+        def fault_flow_legacy(name, stream_blob, expected_reason,
+                              expect_status=422, reject=False, check_offset=None):
+            """Header-level failures still reject/abort the whole call."""
             st, _, body = http_json("POST", f"{base}/api/calls", {"title": name})
             fc = json.loads(body)["id"]
             st, _, body = http_json("POST", f"{base}/api/calls/{fc}/stream",
@@ -219,63 +220,213 @@ def run_inprocess_tests(data_dir: Path):
             want_status = "rejected" if reject else "aborted"
             check(f"{name}: status {want_status}", meta["status"] == want_status,
                   meta["status"])
-            check(f"{name}: reason {expected_reason}", meta["abort_reason"] == expected_reason,
-                  meta["abort_reason"])
+            check(f"{name}: reason {expected_reason}",
+                  meta["abort_reason"] == expected_reason, meta["abort_reason"])
             if check_offset is not None:
-                check(f"{name}: offset {check_offset}", meta.get("abort_offset") == check_offset,
+                check(f"{name}: offset {check_offset}",
+                      meta.get("abort_offset") == check_offset,
                       meta.get("abort_offset"))
-            if not reject:
-                st2, _, arch = conn_request(port, "GET", f"/api/calls/{fc}/download")
-                check(f"{name}: archive download 200", st2 == 200, st2)
-                ps = parse_pages(arch)
-                check(f"{name}: archive closed with EOS", ps[-1].is_eos and arch[:4] == b"OggS")
-                return fc, meta, arch
-            else:
+            if reject:
                 st2, _, _ = conn_request(port, "GET", f"/api/calls/{fc}/audio")
                 check(f"{name}: audio unavailable (409/404)", st2 in (409, 404), st2)
-                return fc, meta, None
+            return fc, meta, None
 
-        # CRC corruption inside page 3
+        def resync_flow(name, stream_blob, expected_reason, bad_start,
+                        recovery_start, lost_samples=None, expect_status=200):
+            """A bad page followed by qualified pages: the call keeps going."""
+            st, _, body = http_json("POST", f"{base}/api/calls", {"title": name})
+            fc = json.loads(body)["id"]
+            st, _, body = http_json("POST", f"{base}/api/calls/{fc}/stream",
+                                    body=stream_blob, raw=True,
+                                    headers={"Content-Type": "application/ogg"})
+            check(f"{name}: stream response {expect_status}", st == expect_status,
+                  f"{st} {body[:200]}")
+            meta = json.loads(body)
+            check(f"{name}: still completed", meta["status"] == "completed",
+                  meta["status"])
+            segs = meta["bad_segments"]
+            check(f"{name}: one bad segment recorded", len(segs) == 1, len(segs))
+            seg = segs[0]
+            check(f"{name}: segment reason {expected_reason}",
+                  seg["reason"] == expected_reason, seg["reason"])
+            check(f"{name}: segment starts at bad page {bad_start}",
+                  seg["start_offset"] == bad_start, seg["start_offset"])
+            check(f"{name}: segment ends at qualified page {recovery_start}",
+                  seg["end_offset"] == recovery_start, seg["end_offset"])
+            check(f"{name}: segment recovered", seg["recovered"] is True)
+            check(f"{name}: no good page lost (length exact)",
+                  seg["length_bytes"] == recovery_start - bad_start)
+            if lost_samples is not None:
+                check(f"{name}: lost samples {lost_samples}",
+                      seg["lost_samples"] == lost_samples, seg["lost_samples"])
+            # playable archive excludes exactly the bad segment bytes
+            st2, _, arch = conn_request(port, "GET", f"/api/calls/{fc}/download")
+            check(f"{name}: archive download 200", st2 == 200, st2)
+            ps = parse_pages(arch)
+            check(f"{name}: archive closed with EOS", ps[-1].is_eos and arch[:4] == b"OggS")
+            good_len = len(stream_blob) - (recovery_start - bad_start)
+            check(f"{name}: archive size = upload minus bad segment",
+                  len(arch) == good_len, f"{len(arch)} vs {good_len}")
+            # every archived page is byte-identical to an uploaded good page
+            good_frames = {pg.frame for pg in pages
+                           if not (bad_start <= pg.offset < recovery_start)}
+            check(f"{name}: archived pages verbatim good pages",
+                  all(pg.frame in good_frames for pg in ps))
+            # the bad page bytes must not appear in the archive
+            check(f"{name}: bad bytes absent from archive",
+                  stream_blob[bad_start:recovery_start] not in arch)
+            return fc, meta, arch
+
+        def giveup_flow(name, stream_blob, expected_reason, bad_start):
+            """No qualified page within the window: legacy abort semantics."""
+            st, _, body = http_json("POST", f"{base}/api/calls", {"title": name})
+            fc = json.loads(body)["id"]
+            st, _, body = http_json("POST", f"{base}/api/calls/{fc}/stream",
+                                    body=stream_blob, raw=True,
+                                    headers={"Content-Type": "application/ogg"})
+            check(f"{name}: stream response 422", st == 422, f"{st}")
+            meta = json.loads(body)
+            check(f"{name}: status aborted", meta["status"] == "aborted",
+                  meta["status"])
+            check(f"{name}: reason {expected_reason}",
+                  meta["abort_reason"] == expected_reason, meta["abort_reason"])
+            check(f"{name}: abort offset {bad_start}",
+                  meta["abort_offset"] == bad_start, meta["abort_offset"])
+            seg = meta["bad_segments"][-1]
+            check(f"{name}: unresolved segment not recovered",
+                  seg["recovered"] is False and seg.get("window_exhausted") is True)
+            st2, _, arch = conn_request(port, "GET", f"/api/calls/{fc}/download")
+            check(f"{name}: prefix archive 200", st2 == 200, st2)
+            check(f"{name}: archive is good prefix + EOS",
+                  arch[:bad_start] == stream_blob[:bad_start] and
+                  parse_pages(arch)[-1].is_eos)
+            return fc, meta, arch
+
+        # CRC corruption inside page 3 -> page 4 is the next qualified page.
+        # Bad segment [4870, 10097); granule 48000 -> 144000 = 96000 lost (2.0 s).
         bad_crc = bytearray(data)
         off = pages[3].offset + 200
         bad_crc[off] ^= 0xFF
-        fc, meta, arch = fault_flow("bad-crc", bytes(bad_crc), "bad_page_crc",
-                                    check_offset=pages[3].offset)
-        check("crc fault bad_page details", meta["bad_page"]["stored_crc"] !=
-              meta["bad_page"]["calculated_crc"])
+        fc, meta, arch = resync_flow(
+            "bad-crc", bytes(bad_crc), "bad_page_crc",
+            bad_start=pages[3].offset, recovery_start=pages[4].offset,
+            lost_samples=96000)
+        check("crc fault bad_page details retained",
+              meta["bad_segments"][0]["bad_page"]["stored_crc"] !=
+              meta["bad_segments"][0]["bad_page"]["calculated_crc"])
         samples = decode_samples(arch, data_dir)
-        check("crc archive decodes (~47688)", isinstance(samples, int) and
-              abs(samples - 47688) <= 1920 * 2, samples)
+        # good packets: pages 0-2 (48000 granule) + pages 4-5; real decoded
+        # samples equal the packets present, the timeline gap is preserved.
+        check("crc stitched archive decodes", isinstance(samples, int), samples)
         # raw evidence is byte-identical to what was uploaded
         st, _, raw = conn_request(port, "GET", f"/api/calls/{fc}/raw")
         check("raw evidence equals uploaded bytes", st == 200 and raw == bytes(bad_crc))
 
-        # Magic corruption at page 2 start
+        # Magic corruption at page 2 start -> page 3 recovers.
         bad_magic = bytearray(data)
         bad_magic[pages[2].offset] = ord("X")
-        fault_flow("bad-magic", bytes(bad_magic), "bad_page_magic",
-                   check_offset=pages[2].offset)
+        resync_flow("bad-magic", bytes(bad_magic), "bad_page_magic",
+                    bad_start=pages[2].offset, recovery_start=pages[3].offset)
 
-        # Version corruption at page 2
+        # Version corruption at page 2 -> page 3 recovers.
         bad_ver = bytearray(data)
         bad_ver[pages[2].offset + 4] = 1
-        fault_flow("bad-version", bytes(bad_ver), "bad_page_version",
-                   check_offset=pages[2].offset)
+        resync_flow("bad-version", bytes(bad_ver), "bad_page_version",
+                    bad_start=pages[2].offset, recovery_start=pages[3].offset)
 
-        # Sequence gap: renumber page 3 to seq 9 with valid CRC
+        # Intact page with a seq gap QUALIFIES (no bad segment at all):
+        # renumber page 3 to seq 9, then 4->10, 5->11 with valid CRCs.
         p3_new = rebuild_page(data[pages[3].offset:pages[3].end_offset], seq=9)
-        seq_gap = data[:pages[3].offset] + p3_new + data[pages[3].end_offset:]
-        fault_flow("seq-gap", seq_gap, "bad_page_seq", check_offset=pages[3].offset)
+        p4_new = rebuild_page(data[pages[4].offset:pages[4].end_offset], seq=10)
+        p5_new = rebuild_page(data[pages[5].offset:pages[5].end_offset], seq=11)
+        seq_gap = (data[:pages[3].offset] + p3_new + p4_new + p5_new)
+        st, _, body = http_json("POST", f"{base}/api/calls", {"title": "seq-gap"})
+        sgid = json.loads(body)["id"]
+        st, _, body = http_json("POST", f"{base}/api/calls/{sgid}/stream",
+                                body=seq_gap, raw=True,
+                                headers={"Content-Type": "application/ogg"})
+        sgmeta = json.loads(body)
+        check("seq-gap accepted as qualified (200)", st == 200, st)
+        check("seq-gap no bad segments", sgmeta["bad_segment_count"] == 0,
+              sgmeta.get("bad_segment_count"))
+        check("seq-gap completed", sgmeta["status"] == "completed", sgmeta["status"])
+        check("seq-gap last seq 11", sgmeta["last_seq"] == 11, sgmeta["last_seq"])
 
-        # Serial mismatch: change serial of page 3 with valid CRC/seq
+        # Serial mismatch on page 3: foreign serial does not qualify; the
+        # next same-serial page (page 4) recovers.
         p3_ser = rebuild_page(data[pages[3].offset:pages[3].end_offset],
                               serial=0x12345678)
         ser_bad = data[:pages[3].offset] + p3_ser + data[pages[3].end_offset:]
-        fault_flow("serial-mismatch", ser_bad, "bad_page_serial",
-                   check_offset=pages[3].offset)
+        resync_flow("serial-mismatch", ser_bad, "bad_page_serial",
+                    bad_start=pages[3].offset, recovery_start=pages[4].offset)
+
+        # Retransmitted stale page inside the window does not qualify: a CRC
+        # bad page 3, then a valid but old seq=1 page, then real page 4.
+        stale = rebuild_page(data[pages[2].offset:pages[2].end_offset], seq=1)
+        stale_blob = (bytes(bad_crc[:pages[4].offset]) + stale +
+                      data[pages[4].offset:])
+        st, _, body = http_json("POST", f"{base}/api/calls", {"title": "stale-page"})
+        stid = json.loads(body)["id"]
+        st, _, body = http_json("POST", f"{base}/api/calls/{stid}/stream",
+                                body=stale_blob, raw=True,
+                                headers={"Content-Type": "application/ogg"})
+        stmeta = json.loads(body)
+        sseg = stmeta["bad_segments"][0]
+        check("stale page skipped, real page 4 recovers",
+              stmeta["status"] == "completed" and
+              sseg["recovery_seq"] == 4 and
+              sseg["end_offset"] == pages[4].offset + len(stale),
+              (stmeta["status"], sseg))
+
+        # Give-up: bad page 3 immediately followed by >1 MiB of junk.
+        junk = b"J" * ((1 << 20) + 100)
+        giveup_blob = bytes(bad_crc[:pages[4].offset]) + junk
+        giveup_flow("giveup-1mib", giveup_blob, "bad_page_crc", pages[3].offset)
+
+        # Upload ends while still scanning: abort with the bad page reason.
+        eof_blob = bytes(bad_crc[:pages[3].offset + 10])
+        st, _, body = http_json("POST", f"{base}/api/calls", {"title": "eof-resync"})
+        eofid = json.loads(body)["id"]
+        st, _, body = http_json("POST", f"{base}/api/calls/{eofid}/stream",
+                                body=eof_blob, raw=True,
+                                headers={"Content-Type": "application/ogg"})
+        eofmeta = json.loads(body)
+        check("eof-in-resync aborted with bad page reason/offset",
+              eofmeta["status"] == "aborted" and
+              eofmeta["abort_reason"] == "bad_page_crc" and
+              eofmeta["abort_offset"] == pages[3].offset,
+              (eofmeta["status"], eofmeta["abort_reason"], eofmeta["abort_offset"]))
+        eseg = eofmeta["bad_segments"][-1]
+        check("eof segment spans to upload end, not recovered",
+              eseg["recovered"] is False and eseg["end_offset"] == len(eof_blob))
+
+        # Two bad segments in one call, both recovered.
+        two_bad = bytearray(data)
+        two_bad[pages[2].offset + 100] ^= 0xFF
+        two_bad[pages[4].offset + 100] ^= 0xFF
+        st, _, body = http_json("POST", f"{base}/api/calls", {"title": "two-bad"})
+        tbid = json.loads(body)["id"]
+        st, _, body = http_json("POST", f"{base}/api/calls/{tbid}/stream",
+                                body=bytes(two_bad), raw=True,
+                                headers={"Content-Type": "application/ogg"})
+        tbmeta = json.loads(body)
+        check("two bad segments recorded",
+              tbmeta["status"] == "completed" and len(tbmeta["bad_segments"]) == 2,
+              (tbmeta["status"], len(tbmeta["bad_segments"])))
+        b0, b1 = tbmeta["bad_segments"]
+        check("two segments exact offsets",
+              (b0["start_offset"], b0["end_offset"]) ==
+              (pages[2].offset, pages[3].offset) and
+              (b1["start_offset"], b1["end_offset"]) ==
+              (pages[4].offset, pages[5].offset))
+        st2, _, tarch = conn_request(port, "GET", f"/api/calls/{tbid}/download")
+        tpages = parse_pages(tarch)
+        check("two-hole archive keeps head/tags + pages 3,5 + EOS",
+              [pg.seq for pg in tpages] == [0, 1, 3, 5] and tpages[-1].is_eos)
+        tdec = decode_samples(tarch, data_dir)
+        check("two-hole archive decodes", isinstance(tdec, int), tdec)
 
         # Missing OpusHead: craft page0 with a non-OpusHead packet, keep tags page
-        fake_head = ogg.build_eos_page(0xABCDEF01, 0, 0)  # placeholder, rebuild below
         # Build a real BOS page containing a bogus packet of 16 bytes.
         bogus_pkt = b"NOT-OPUS-HEAD!!!"  # 16 bytes -> lacing 16 (<255)
         bos = bytearray(27 + 1 + len(bogus_pkt))
@@ -296,15 +447,15 @@ def run_inprocess_tests(data_dir: Path):
                                serial=0xABCDEF01, seq=i)
             rest += fr
         missing_head = bytes(bos) + tags_page + rest
-        fault_flow("missing-head", missing_head, "missing_opus_head",
-                   expect_status=422, reject=True)
+        fault_flow_legacy("missing-head", missing_head, "missing_opus_head",
+                          expect_status=422, reject=True)
 
         # Missing OpusTags: drop page1 and renumber pages 2..5 to seq 1..4
         no_tags = data[:pages[1].offset]  # page0 OpusHead
         for i, pg in enumerate(pages[2:], start=1):
             no_tags += rebuild_page(data[pg.offset:pg.end_offset], seq=i)
-        fault_flow("missing-tags", no_tags, "missing_opus_tags",
-                   expect_status=422, reject=True)
+        fault_flow_legacy("missing-tags", no_tags, "missing_opus_tags",
+                          expect_status=422, reject=True)
 
         # ---- concurrent uploads + downloads ----------------------------------
         print("\n--- concurrency ---")

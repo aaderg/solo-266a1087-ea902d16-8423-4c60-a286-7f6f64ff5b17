@@ -93,6 +93,37 @@ def inject_fault(data: bytearray, fault: str, pages) -> bytes:
         struct.pack_into("<I", buf, 22, 0)
         struct.pack_into("<I", buf, 22, ogg.ogg_crc(buf))
         return bytes(data[:pg.offset]) + bytes(buf) + bytes(data[pg.end_offset:])
+    if fault == "foreign":
+        # A complete page from another logical stream (valid CRC, foreign
+        # serial) spliced in place: it must not qualify; the next same-serial
+        # page resumes the call and the skipped range is recorded.
+        pg = pages[min(3, len(pages) - 1)]
+        buf = bytearray(data[pg.offset:pg.end_offset])
+        struct.pack_into("<I", buf, 14, 0x0BADF00D)
+        struct.pack_into("<I", buf, 22, 0)
+        struct.pack_into("<I", buf, 22, ogg.ogg_crc(buf))
+        return bytes(data[:pg.offset]) + bytes(buf) + bytes(data[pg.end_offset:])
+    if fault == "stale":
+        # A retransmitted old page (valid CRC, seq lower than the last
+        # accepted page) spliced after a CRC-bad page: it must not qualify.
+        bad = bytearray(data)
+        target = pages[min(3, len(pages) - 1)]
+        bad[target.offset + 200] ^= 0xFF
+        old = pages[min(2, len(pages) - 1)]
+        buf = bytearray(data[old.offset:old.end_offset])
+        struct.pack_into("<I", buf, 18, max(0, old.seq - 1) & 0xFFFFFFFF)
+        struct.pack_into("<I", buf, 22, 0)
+        struct.pack_into("<I", buf, 22, ogg.ogg_crc(buf))
+        return (bytes(bad[:target.end_offset]) + bytes(buf) +
+                bytes(data[target.end_offset:]))
+    if fault == "giveup":
+        # CRC-bad page immediately followed by >1 MiB of junk with no OggS:
+        # no qualified page within the window, so the call aborts the legacy
+        # way with the original bad page reason/offset.
+        bad = bytearray(data)
+        target = pages[min(3, len(pages) - 1)]
+        bad[target.offset + 200] ^= 0xFF
+        return bytes(bad[:target.end_offset]) + b"J" * ((1 << 20) + 100)
     raise ValueError(f"unknown fault {fault}")
 
 
@@ -144,7 +175,8 @@ def main():
     ap.add_argument("--http-chunked", action="store_true",
                     help="use literal HTTP chunked transfer for stream mode")
     ap.add_argument("--fault", choices=["none", "crc", "magic", "version",
-                                        "seq", "serial", "disconnect"],
+                                        "seq", "serial", "foreign", "stale",
+                                        "giveup", "disconnect"],
                     default="none")
     args = ap.parse_args()
 
@@ -205,6 +237,11 @@ def main():
         print(f"stream response {st}: status={meta.get('status')} "
               f"reason={meta.get('abort_reason')} offset={meta.get('abort_offset')} "
               f"duration={meta.get('duration_seconds')}s")
+        for i, seg in enumerate(meta.get("bad_segments", [])):
+            print(f"  bad segment {i}: [{seg.get('start_offset')}, "
+                  f"{seg.get('end_offset')}) reason={seg.get('reason')} "
+                  f"lost={seg.get('lost_duration_seconds')}s "
+                  f"recovered={seg.get('recovered')}")
     elif args.mode == "stream" and args.http_chunked:
         resp = raw_chunked_upload(host, port, f"/api/calls/{cid}/stream", blob)
         print("chunked stream response:\n", (resp or "")[-800:])

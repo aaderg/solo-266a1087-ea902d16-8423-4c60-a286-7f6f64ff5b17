@@ -257,3 +257,23 @@ input[type="file"]::file-selector-button:hover { background: #f1f5f9; }
   .detail-actions .btn { flex: 1; }
   .footer { padding: 14px 16px; }
 }
+
+/* ---------- bad segments table ---------- */
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+.seg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 760px; }
+.seg-table th, .seg-table td {
+  padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line);
+  vertical-align: top; white-space: nowrap;
+}
+.seg-table thead th {
+  background: #f8fafc; color: var(--ink-2); font-weight: 650;
+  position: sticky; top: 0; z-index: 1;
+}
+.seg-table tbody tr:last-child td { border-bottom: none; }
+.seg-table tbody tr:hover { background: #f8fafc; }
+.seg-table code { font-family: var(--mono); font-size: 11.5px; }
+.seg-table .sub { color: var(--ink-3); font-family: var(--mono); font-size: 10.5px; }
+.seg-table .mono { font-family: var(--mono); }
+.seg-ok { color: var(--green); font-weight: 650; }
+.seg-warn { color: var(--amber); font-weight: 650; }
+.seg-bad { color: var(--red); font-weight: 650; }
